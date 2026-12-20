@@ -519,7 +519,7 @@ export class ConfigBuilder {
   }
 
   /** 生成完整配置：多节点 + 分组（供测速/切换）+ 规则驱动的分流 + tun fd 占位。 */
-  static build(profiles: Profile[], selected: number, rules: RuleItem[]): string {
+  static build(profiles: Profile[], selected: number, rules: RuleItem[], webrtcMode: string = 'stun'): string {
     const lines: string[] = [];
     // 只走 tun，不开本地混合端口：allow-lan:false 时它虽只绑 127.0.0.1，
     // 但本机任意应用都能无认证借道（7890），没必要留这个面。
@@ -603,6 +603,17 @@ export class ConfigBuilder {
     // ipinfo/ippure 经国内 DoH 解析可能拿到国内 CDN 地址，被 GEOIP,CN 判直连，
     // 测出来是本地宽带 IP（2026-12-20 家宽节点实测），同样固定走代理。
     lines.push('  - DOMAIN-SUFFIX,ipinfo.io,PROXY');
+    // WebRTC 泄露防护（设置开关，2026-12-20 栋仔定）：浏览器 STUN 查询走 UDP
+    // 直连会暴露真实公网 IP/IPv6，HTTP 类节点又不支持 UDP，只能阻断。
+    // stun 只拦 STUN/TURN 常用端口；all-udp 拦全部 UDP（DNS 已被 dns-hijack 接管不受影响）。
+    if (webrtcMode === 'all-udp') {
+      lines.push('  - NETWORK,UDP,REJECT');
+    } else if (webrtcMode !== 'off') {
+      lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT');
+      lines.push('  - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT');
+      lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT');
+      lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19305)),REJECT');
+    }
     lines.push('  - DOMAIN-SUFFIX,ippure.com,PROXY');
     const active: RuleItem[] = rules.filter((rule: RuleItem) => rule.enabled);
     if (active.length === 0) {
