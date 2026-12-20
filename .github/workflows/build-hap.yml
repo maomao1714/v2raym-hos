@@ -9,6 +9,15 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      bundle_name:
+        description: "Override bundleName (empty = repo default; use a different one to install side-by-side)"
+        required: false
+        default: ""
+      app_name:
+        description: "Override app display name (empty = repo default)"
+        required: false
+        default: ""
 
 permissions:
   contents: write   # 需要在 tag hap-latest 上创建/更新 Release 并替换资产
@@ -32,6 +41,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Override bundle / app name (side-by-side test builds)
+        if: ${{ inputs.bundle_name != '' || inputs.app_name != '' }}
+        env:
+          BUNDLE_NAME: ${{ inputs.bundle_name }}
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          if [ -n "$BUNDLE_NAME" ]; then
+            sed -i "s/\"bundleName\": \"[^\"]*\"/\"bundleName\": \"$BUNDLE_NAME\"/" app/AppScope/app.json5
+          fi
+          if [ -n "$APP_NAME" ]; then
+            python3 - <<'PYEOF'
+          import json, os
+          for f in ['app/AppScope/resources/base/element/string.json',
+                    'app/entry/src/main/resources/base/element/string.json']:
+              d = json.load(open(f))
+              for item in d.get('string', []):
+                  if item.get('value') == 'V2rayM':
+                      item['value'] = os.environ['APP_NAME']
+              json.dump(d, open(f, 'w'), ensure_ascii=False, indent=2)
+          PYEOF
+          fi
+          grep bundleName app/AppScope/app.json5
+          grep -h '"value"' app/AppScope/resources/base/element/string.json
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
