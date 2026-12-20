@@ -113,6 +113,8 @@ export interface AppSettings {
   keepAlive: boolean;
   /** 应用启动时是否静默更新所有带链接的订阅分组（开关，默认关） */
   autoUpdateOnStart: boolean;
+  /** WebRTC 泄露防护：off 不拦 / stun 只拦 STUN 端口 / all-udp 拦全部 UDP（默认 stun） */
+  webrtcMode: string;
 }
 
 /** 订阅分组配额：解析自响应头 subscription-userinfo（upload/download/total/expire）。 */
