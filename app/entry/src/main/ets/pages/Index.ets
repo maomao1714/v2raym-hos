@@ -115,6 +115,7 @@ interface SettingsPatch {
   failover?: boolean;
   keepAlive?: boolean;
   autoUpdateOnStart?: boolean;
+  webrtcMode?: string;
 }
 
 /**
@@ -376,7 +377,7 @@ struct Index {
   @State settingsPanel: boolean = false;
   @State settings: AppSettings = {
     testConcurrency: 24, speedBytes: 5242880,
-    autoConnect: true, failover: true, keepAlive: true, autoUpdateOnStart: false
+    autoConnect: true, failover: true, keepAlive: true, autoUpdateOnStart: false, webrtcMode: 'stun'
   };
   @State coreVersion: string = '';
 
@@ -3500,7 +3501,8 @@ struct Index {
       autoConnect: patch.autoConnect !== undefined ? patch.autoConnect : this.settings.autoConnect,
       failover: patch.failover !== undefined ? patch.failover : this.settings.failover,
       keepAlive: patch.keepAlive !== undefined ? patch.keepAlive : this.settings.keepAlive,
-      autoUpdateOnStart: patch.autoUpdateOnStart !== undefined ? patch.autoUpdateOnStart : this.settings.autoUpdateOnStart
+      autoUpdateOnStart: patch.autoUpdateOnStart !== undefined ? patch.autoUpdateOnStart : this.settings.autoUpdateOnStart,
+      webrtcMode: patch.webrtcMode !== undefined ? patch.webrtcMode : this.settings.webrtcMode
     };
   }
 
@@ -4372,7 +4374,7 @@ struct Index {
       }
       this.applyRealityModeCache();
       this.prepareRealityProbe();
-      const config: string = ConfigBuilder.build(this.profiles, this.selected, this.rules);
+      const config: string = ConfigBuilder.build(this.profiles, this.selected, this.rules, this.settings.webrtcMode);
       FileStore.writeText(FileStore.configPath(this.filesDir), config);
       const want: Want = {
         bundleName: BUNDLE_NAME,
@@ -5435,6 +5437,25 @@ struct Index {
 
           // ---- 代理与分流 ----
           this.settingSection('代理与分流')
+          Column({ space: 4 }) {
+            Text('WebRTC 泄露防护').fontSize(15).fontColor('#1A1A1A')
+            Text('浏览器 STUN 查询会暴露真实 IP；重新连接后生效').fontSize(12).fontColor('#5A5A5A')
+            Row({ space: 8 }) {
+              ForEach([['off', '关闭'], ['stun', '拦 STUN'], ['all-udp', '拦全部 UDP']],
+                (item: string[]) => {
+                  Text(item[1])
+                    .fontSize(13)
+                    .fontColor(this.settings.webrtcMode === item[0] ? '#FFFFFF' : '#1A1A1A')
+                    .backgroundColor(this.settings.webrtcMode === item[0] ? '#8E2F2F' : '#EDEDED')
+                    .borderRadius(14)
+                    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                    .onClick(() => { this.patchSettings({ webrtcMode: item[0] }); })
+                }, (item: string[]) => item[0])
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ top: 6, bottom: 6 })
           this.settingEntry('分应用代理', '全部走代理 / 仅白名单 / 排除黑名单，手动填包名', false,
             () => { this.openAppScope(); })
           this.settingEntry('分流规则', '逐条编辑规则，可从网址更新规则集并导出/导入 JSON', false,
