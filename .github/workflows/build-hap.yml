@@ -50,6 +50,9 @@ jobs:
         run: |
           if [ -n "$BUNDLE_NAME" ]; then
             sed -i "s/\"bundleName\": \"[^\"]*\"/\"bundleName\": \"$BUNDLE_NAME\"/" app/AppScope/app.json5
+            # 代码里有写死的 BUNDLE_NAME 常量（拉起 VPN 扩展/保活/看门狗用），
+            # 只改 app.json5 会导致扩展启动失败（undefined / bundleUid mismatch）
+            grep -rl "com.maoxu.v2rayng" app/entry/src/main/ets/ | xargs sed -i "s/com\.maoxu\.v2rayng/$BUNDLE_NAME/g"
           fi
           if [ -n "$APP_NAME" ]; then
             python3 - <<'PYEOF'
