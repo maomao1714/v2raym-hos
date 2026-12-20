@@ -600,6 +600,10 @@ export class ConfigBuilder {
     // 否则「绕过中国域名/中国 IP」会把它们判成直连，测回来的是本地宽带地址，不是节点出口。
     lines.push('  - DOMAIN-SUFFIX,ipip.net,PROXY');
     lines.push('  - DOMAIN-SUFFIX,ip.sb,PROXY');
+    // ipinfo/ippure 经国内 DoH 解析可能拿到国内 CDN 地址，被 GEOIP,CN 判直连，
+    // 测出来是本地宽带 IP（2026-12-20 家宽节点实测），同样固定走代理。
+    lines.push('  - DOMAIN-SUFFIX,ipinfo.io,PROXY');
+    lines.push('  - DOMAIN-SUFFIX,ippure.com,PROXY');
     const active: RuleItem[] = rules.filter((rule: RuleItem) => rule.enabled);
     if (active.length === 0) {
       // 兜底：规则文件被清空也不能让内核直接放行全部流量
