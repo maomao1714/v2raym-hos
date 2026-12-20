@@ -481,7 +481,12 @@ export class ConfigBuilder {
     } else if (profile.tls) {
       lines.push('    tls: true');
       if (profile.sni.length > 0) {
-        lines.push('    servername: ' + ConfigBuilder.quote(profile.sni));
+        // mihomo http/socks5 出站的 TLS SNI 字段是 sni；servername 是
+        // vmess/vless/trojan 的写法，写错会被内核忽略导致握手失败
+        // （家宽 HTTPS 代理节点 2026-12-20 实测需求）。
+        const sniKey: string = (profile.type === 'http' || profile.type === 'socks5')
+          ? 'sni' : 'servername';
+        lines.push('    ' + sniKey + ': ' + ConfigBuilder.quote(profile.sni));
       }
       if (profile.fingerprint.length > 0) {
         lines.push('    client-fingerprint: ' + ConfigBuilder.quote(profile.fingerprint));
