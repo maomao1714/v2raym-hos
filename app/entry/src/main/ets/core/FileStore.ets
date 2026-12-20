@@ -358,7 +358,8 @@ export class FileStore {
   static loadSettings(filesDir: string): AppSettings {
     const fallback: AppSettings = {
       testConcurrency: 24, speedBytes: 5242880,
-      autoConnect: true, failover: true, keepAlive: true, autoUpdateOnStart: false
+      autoConnect: true, failover: true, keepAlive: true, autoUpdateOnStart: false,
+      webrtcMode: 'stun'
     };
     const text: string = FileStore.readText(FileStore.settingsPath(filesDir));
     if (text.length === 0) {
@@ -381,6 +382,10 @@ export class FileStore {
       }
       if (st.keepAlive === undefined || st.keepAlive === null) {
         st.keepAlive = fallback.keepAlive;
+      }
+      if (st.webrtcMode === undefined || st.webrtcMode === null ||
+        (st.webrtcMode !== 'off' && st.webrtcMode !== 'stun' && st.webrtcMode !== 'all-udp')) {
+        st.webrtcMode = fallback.webrtcMode;
       }
       if (st.autoUpdateOnStart === undefined || st.autoUpdateOnStart === null) {
         st.autoUpdateOnStart = fallback.autoUpdateOnStart;
