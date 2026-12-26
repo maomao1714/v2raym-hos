@@ -5,6 +5,11 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vpnExtension, http, connection } from '@kit.NetworkKit';
 import { PromptAction } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
+// ScanKit 是 HMS 系统模块，公开 OpenHarmony SDK 不带、部分设备/侧载环境运行时也可能缺失。
+// 不能静态 import：页面模块加载时就解析它，缺失时整个 App 启动即闪退（2026-12-26 测试包实测）；
+// ArkTS 又禁止对 Kit 用 import lazy（编译器报错）。改在 scanImport 里动态 import，
+// 只有点「扫码导入」时才加载，失败也只影响扫码本身。类型用 import type（编译期擦除，不触发运行时加载）。
+import type { scanBarcode } from '@kit.ScanKit';
 import { ProxyLink } from '../core/ProxyLink';
 import { Profile, CoreState, DelayBody, DelayReq, DelayRes, RuleItem, AppScope, AppSettings, SubQuota, FetchResult, BackupPayload, RealityProbeReq } from '../core/Model';
 import { ConfigBuilder } from '../core/ConfigBuilder';
@@ -421,6 +426,17 @@ struct Index {
   @State groupPanel: boolean = false;
   @State gName: string = '';
   @State gUrl: string = '';
+
+  // 分享面板（复制 / 二维码）：单条节点、整组、多选共用一个面板。
+  // shareText 是二维码内容兼主复制内容；shareExtraText 是第二份可复制内容
+  //（订阅组时为整组全部节点链接），为空则不显示第二个复制按钮。
+  @State shareOpen: boolean = false;
+  @State shareTitle: string = '';
+  @State shareHint: string = '';
+  @State shareText: string = '';
+  @State shareCopyLabel: string = '复制链接';
+  @State shareExtraText: string = '';
+  @State shareExtraLabel: string = '';
 
   // Geo 资源管理页：geoip.dat / geosite.dat 大小与修改时间文案、忙碌标志
   @State geoPanel: boolean = false;
@@ -1821,25 +1837,182 @@ struct Index {
     });
   }
 
-  /** 复制节点分享链接到剪贴板；原始 link 缺失时按字段现场重建。 */
-  copyLink(index: number): void {
-    const p: Profile = this.profiles[index];
-    let link: string = p.link;
-    if (link.length === 0) {
-      try {
-        link = ProxyLink.toLink(p);
-      } catch (err) {
-        this.toast.showToast({ message: '该节点无法生成链接' });
-        return;
-      }
+  /** 节点的分享链接；原始 link 缺失时按字段现场重建，生成不了返回空串。 */
+  linkOf(p: Profile): string {
+    if (p.link.length > 0) {
+      return p.link;
     }
+    try {
+      return ProxyLink.toLink(p);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /** 把任意文本放进剪贴板并提示（链接含凭据，只进剪贴板、不落日志）。 */
+  copyText(text: string, doneMsg: string): void {
+    if (text.length === 0) {
+      this.toast.showToast({ message: '没有可复制的内容' });
+      return;
+    }
+    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    pasteboard.getSystemPasteboard().setDataSync(data);
+    this.toast.showToast({ message: doneMsg });
+  }
+
+  /** 复制节点分享链接到剪贴板。 */
+  copyLink(index: number): void {
+    const link: string = this.linkOf(this.profiles[index]);
     if (link.length === 0) {
       this.toast.showToast({ message: '该节点无法生成链接' });
       return;
     }
-    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, link);
-    pasteboard.getSystemPasteboard().setDataSync(data);
-    this.toast.showToast({ message: '链接已复制' });
+    this.copyText(link, '链接已复制');
+  }
+
+  /** 一组（或一批）节点的全部链接，一行一条；返回 [拼好的文本, 无法生成的条数]。 */
+  linksOf(indices: number[]): string[] {
+    const lines: string[] = [];
+    let failed: number = 0;
+    indices.forEach((i: number) => {
+      const link: string = this.linkOf(this.profiles[i]);
+      if (link.length > 0) {
+        lines.push(link);
+      } else {
+        failed = failed + 1;
+      }
+    });
+    return [lines.join('\n'), String(failed)];
+  }
+
+  /** 打开分享面板：二维码 + 复制。extraText 非空时再给一个复制按钮。 */
+  openShare(title: string, hint: string, text: string, copyLabel: string,
+    extraText: string = '', extraLabel: string = ''): void {
+    this.shareTitle = title;
+    this.shareHint = hint;
+    this.shareText = text;
+    this.shareCopyLabel = copyLabel;
+    this.shareExtraText = extraText;
+    this.shareExtraLabel = extraLabel;
+    this.shareOpen = true;
+  }
+
+  /** 单条节点分享：二维码就是这条配置的分享链接。 */
+  openNodeShare(index: number): void {
+    const p: Profile = this.profiles[index];
+    const link: string = this.linkOf(p);
+    if (link.length === 0) {
+      this.toast.showToast({ message: '该节点无法生成链接' });
+      return;
+    }
+    this.openShare(p.name, '用另一台设备的客户端扫码即可导入这条配置；也可以复制链接粘贴导入。',
+      link, '复制这条链接');
+  }
+
+  /**
+   * 整组分享：订阅组的二维码是订阅链接（扫码后整组一起导入、还能继续更新），
+   * 另外可复制整组全部节点链接；手动组没有订阅链接，复制/二维码都是整组链接本身。
+   */
+  openGroupShare(key: string, title: string): void {
+    const group: NodeGroup | undefined = this.nodeGroupByKey(key);
+    const indices: number[] = group !== undefined ? group.indices : [];
+    const packed: string[] = this.linksOf(indices);
+    const allLinks: string = packed[0];
+    const failed: number = Number.parseInt(packed[1]);
+    const failNote: string = failed > 0 ? '（' + String(failed) + ' 条无法生成链接，已跳过）' : '';
+    if (key.toLowerCase().startsWith('https://')) {
+      this.openShare(title,
+        '二维码是这个分组的订阅链接，另一台设备扫码后整组节点一起导入，之后还能更新订阅。' + failNote,
+        key, '复制订阅链接',
+        allLinks, '复制整组 ' + String(indices.length - failed) + ' 条节点链接');
+      return;
+    }
+    if (allLinks.length === 0) {
+      this.toast.showToast({ message: '这一组还没有可分享的节点' });
+      return;
+    }
+    this.openShare(title,
+      '手动分组没有订阅链接：二维码和复制的都是整组 ' + String(indices.length - failed) +
+        ' 条节点链接，一行一条。' + failNote,
+      allLinks, '复制整组链接');
+  }
+
+  /** 多选分享：勾选节点的链接拼一起，够短出二维码，太长就复制。 */
+  openCheckedShare(): void {
+    const indices: number[] = this.checkedIndices();
+    if (indices.length === 0) {
+      this.toast.showToast({ message: '未勾选节点' });
+      return;
+    }
+    const packed: string[] = this.linksOf(indices);
+    if (packed[0].length === 0) {
+      this.toast.showToast({ message: '勾选节点无可用链接' });
+      return;
+    }
+    this.openShare('已选 ' + String(indices.length) + ' 个节点',
+      '二维码/复制内容是勾选节点的链接，一行一条，另一台设备扫码或粘贴即可导入。',
+      packed[0], '复制这些链接');
+  }
+
+  /**
+   * 扫码导入：拉起系统扫码界面（无需相机权限），扫到的内容按类型分流——
+   * 订阅链接走订阅导入，节点链接（含多行）走文本导入。
+   */
+  async scanImport(): Promise<void> {
+    let value: string = '';
+    try {
+      const scanKit = await import('@kit.ScanKit');
+      const options: scanBarcode.ScanOptions = {
+        scanTypes: [scanKit.scanCore.ScanType.QR_CODE],
+        enableAlbum: true
+      };
+      const result =
+        await scanKit.scanBarcode.startScanForResult(getContext(this) as common.Context, options);
+      value = result.originalValue !== undefined ? result.originalValue.trim() : '';
+    } catch (err) {
+      // 用户取消扫码也会走到这里，不当故障报
+      this.toast.showToast({ message: '未扫到内容' });
+      return;
+    }
+    if (value.length === 0) {
+      this.toast.showToast({ message: '未扫到内容' });
+      return;
+    }
+    const lower: string = value.toLowerCase();
+    const nodeSchemes: string[] = ['vmess://', 'vless://', 'ss://', 'trojan://',
+      'hysteria2://', 'hy2://', 'tuic://', 'anytls://', 'socks5://', 'socks://'];
+    let isNode: boolean = value.indexOf('\n') >= 0;
+    nodeSchemes.forEach((scheme: string) => {
+      if (lower.startsWith(scheme)) {
+        isNode = true;
+      }
+    });
+    // https:// 的 authority 里带 userinfo（user:pass@host）的是 http 代理节点，不是订阅
+    if (!isNode && lower.startsWith('https://')) {
+      let authority: string = value.substring('https://'.length);
+      let cut: number = authority.length;
+      ['/', '?', '#'].forEach((mark: string) => {
+        const at: number = authority.indexOf(mark);
+        if (at >= 0 && at < cut) {
+          cut = at;
+        }
+      });
+      authority = authority.substring(0, cut);
+      if (authority.indexOf('@') > 0) {
+        isNode = true;
+      }
+    }
+    if (isNode) {
+      this.linkInput = value;
+      this.importFromText();
+      return;
+    }
+    if (lower.startsWith('https://')) {
+      this.subInput = value;
+      this.importSubscription();
+      return;
+    }
+    this.toast.showToast({ message: '扫到的内容不是节点或订阅链接' });
   }
 
   /** 带响应头的 GET：httpGet 的底层版本，订阅配额解析需要读 subscription-userinfo 头。 */
@@ -4701,40 +4874,44 @@ struct Index {
     .alignItems(HorizontalAlign.Start)
   }
 
-  // 左滑露出的操作：编辑 / 删除；平时不占位，避免点选节点时误触
+  // 左滑操作按钮：小图标 + 10 号小字，宽 48。原来纯文字按钮 56~76 宽，
+  // 一组 6 个共 336vp，左滑区放不下被挤压，胶囊圆角把按钮挤成圆圈、字变省略号。
+  // 图标按钮 6 个共 288vp 放得下；type 必须 Normal，否则胶囊型忽略 borderRadius(0)。
+  @Builder
+  swipeBtn(icon: Resource, label: string, color: string, action: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Column({ space: 2 }) {
+        Image(icon).width(22).height(22).objectFit(ImageFit.Contain)
+        Text(label).fontSize(10).fontColor('#FFFFFF').maxLines(1)
+      }
+      .justifyContent(FlexAlign.Center)
+    }
+    .height('100%')
+    .width(48)
+    .padding({ left: 0, right: 0, top: 0, bottom: 0 })
+    .borderRadius(0)
+    .backgroundColor(color)
+    .onClick(() => {
+      action();
+    })
+  }
+
+  // 左滑露出的操作：复制 / 二维码 / 编辑 / 删除；平时不占位，避免点选节点时误触
   @Builder
   nodeSwipe(index: number) {
     Row() {
-      Button('复制')
-        .height('100%')
-        .width(92)
-        .fontSize(15)
-        .borderRadius(0)
-        .backgroundColor('#2E7D32')
-        .fontColor('#FFFFFF')
-        .onClick(() => {
-          this.copyLink(index);
-        })
-      Button('编辑')
-        .height('100%')
-        .width(92)
-        .fontSize(15)
-        .borderRadius(0)
-        .backgroundColor('#0A59F7')
-        .fontColor('#FFFFFF')
-        .onClick(() => {
-          this.openEdit(index);
-        })
-      Button('删除')
-        .height('100%')
-        .width(92)
-        .fontSize(15)
-        .borderRadius(0)
-        .backgroundColor('#E84026')
-        .fontColor('#FFFFFF')
-        .onClick(() => {
-          this.removeProfile(index);
-        })
+      this.swipeBtn($r('app.media.ic_copy_w'), '复制', '#2E7D32', () => {
+        this.copyLink(index);
+      })
+      this.swipeBtn($r('app.media.ic_qr_w'), '二维码', '#6A4C93', () => {
+        this.openNodeShare(index);
+      })
+      this.swipeBtn($r('app.media.ic_pencil_w'), '编辑', '#0A59F7', () => {
+        this.openEdit(index);
+      })
+      this.swipeBtn($r('app.media.ic_trash_w'), '删除', '#E84026', () => {
+        this.removeProfile(index);
+      })
     }
     .height('100%')
   }
@@ -4829,167 +5006,97 @@ struct Index {
     })
   }
 
+  // 组头左滑露出的操作：平时不占位，组名给足宽度不再被按钮挤成省略号。
+  // 手动组：搜索 / 测速 / 分享；订阅组再加改名 / 更新 / 删除。
+  @Builder
+  groupSwipe(row: NodeRow) {
+    Row() {
+      this.swipeBtn($r('app.media.ic_search_w'), '搜索', '#546E7A', () => {
+        this.openGroupSearch(row.groupKey, row.groupTitle);
+      })
+      if (row.groupKey.length > 0) {
+        this.swipeBtn($r('app.media.ic_pencil_w'), '改名', '#0A59F7', () => {
+          this.openRename(row.groupKey);
+        })
+        this.swipeBtn($r('app.media.ic_refresh_w'), '更新', '#2E7D32', () => {
+          this.refreshGroup(row.groupKey);
+        })
+      }
+      this.swipeBtn($r('app.media.ic_bolt_w'), '测速', '#F57C00', () => {
+        this.testGroupByKey(row.groupKey);
+      })
+      this.swipeBtn($r('app.media.ic_share_w'), '分享', '#6A4C93', () => {
+        this.openGroupShare(row.groupKey, row.groupTitle);
+      })
+      if (row.groupKey.length > 0) {
+        this.swipeBtn($r('app.media.ic_trash_w'), '删除', '#E84026', () => {
+          this.deleteGroup(row.groupKey);
+        })
+      }
+    }
+    .height('100%')
+  }
+
   @Builder
   groupHeaderRow(row: NodeRow) {
-    // 手动节点组只放「搜索 + 测速」，压成一行；订阅组要放搜索/改名/更新/测速/删除，
-    // 标题给足宽度，按钮统一 30，免得被挤成「订阅 · …」看不全
+    // 组头只留展开箭头 + 组名 + 个数，操作全部左滑出现（见 groupSwipe），
+    // 名字最多两行完整显示，不再被一排按钮覆盖。
     if (row.groupKey.length === 0) {
-      Row({ space: 10 }) {
+      Row({ space: 8 }) {
         Text(row.groupOpen ? '▾' : '▸')
           .fontSize(20)
           .fontColor('#2E2E2E')
           .height(34)
           .width(24)
           .textAlign(TextAlign.Center)
-          .onClick(() => {
-            this.toggleKey(row.groupKey);
-          })
         Text(row.groupTitle)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
           .fontColor('#2E2E2E')
           .layoutWeight(1)
-          .maxLines(1)
+          .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .onClick(() => {
-            this.toggleKey(row.groupKey);
-          })
         Text(String(row.groupCount) + ' 个')
           .fontSize(13)
           .fontColor('#5F6B7A')
-        // 搜索：节点多的时候按名字/服务器找
-        Row() {
-          Image($r('app.media.ic_search')).width(20).height(20).objectFit(ImageFit.Contain)
-        }
-        .width(36)
-        .height(36)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor('#F1F5FF')
-        .borderRadius(18)
-        .border({ width: 1, color: '#DCE7FF' })
-        .onClick(() => {
-          this.openGroupSearch(row.groupKey, row.groupTitle);
-        })
-        Row() {
-          Image($r('app.media.ic_bolt')).width(20).height(20).objectFit(ImageFit.Contain)
-        }
-        .width(36)
-        .height(36)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor('#D8E6FF')
-        .borderRadius(18)
-        .border({ width: 1, color: '#C2D8FF' })
-        .onClick(() => {
-          this.testGroupByKey(row.groupKey);
-        })
+        Text('左滑 ›')
+          .fontSize(11)
+          .fontColor('#9AA5B1')
       }
       .width('100%')
       .padding({ left: 4, right: 8, top: 8, bottom: 6 })
       .margin({ top: 10 })
+      .onClick(() => {
+        this.toggleKey(row.groupKey);
+      })
     } else {
       Column() {
-        Row({ space: 4 }) {
+        Row({ space: 8 }) {
           Text(row.groupOpen ? '▾' : '▸')
             .fontSize(20)
             .fontColor('#2E2E2E')
             .height(34)
             .width(24)
             .textAlign(TextAlign.Center)
-            .onClick(() => {
-              this.toggleKey(row.groupKey);
-            })
           Text(row.groupTitle)
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor('#2E2E2E')
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .maxFontScale(1)
-            .onClick(() => {
-              this.toggleKey(row.groupKey);
-            })
           Text((this.sortByDelay && row.groupCount > 1 ? '↓ ' : '') +
             String(row.groupCount) + ' 个')
             .fontSize(12)
             .fontColor(this.sortByDelay && row.groupCount > 1 ? '#2E7D32' : '#5F6B7A')
-            .onClick(() => {
-              this.toggleKey(row.groupKey);
-            })
-
-          // 搜索：放大镜，只搜这一组，进去后可切「全部」
-          Row() {
-            Image($r('app.media.ic_search')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#D8E6FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#C2D8FF' })
-          .onClick(() => {
-            this.openGroupSearch(row.groupKey, row.groupTitle);
-          })
-
-          // 改名：铅笔（描边轮廓 + 笔尖分界线）
-          Row() {
-            Image($r('app.media.ic_pencil')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#F1F5FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#DCE7FF' })
-          .onClick(() => {
-            this.openRename(row.groupKey);
-          })
-
-          // 更新：半圆箭头
-          Row() {
-            Image($r('app.media.ic_refresh')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#F1F5FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#DCE7FF' })
-          .onClick(() => {
-            this.refreshGroup(row.groupKey);
-          })
-
-          // 测速：闪电
-          Row() {
-            Image($r('app.media.ic_bolt')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#D8E6FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#C2D8FF' })
-          .onClick(() => {
-            this.testGroupByKey(row.groupKey);
-          })
-
-          // 删除整组：红色 ✕，先弹确认再删
-          Row() {
-            Text('✕').fontSize(15).fontColor('#C62828')
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#FDECEA')
-          .borderRadius(15)
-          .border({ width: 1, color: '#F5C6C2' })
-          .onClick(() => {
-            this.deleteGroup(row.groupKey);
-          })
+          Text('左滑 ›')
+            .fontSize(11)
+            .fontColor('#9AA5B1')
         }
         .width('100%')
 
-        // 订阅配额/到期第二行：无配额信息（手动组或订阅未返回）时不占位
+        // 订阅配额/到期第二行：无配额信息时不占位
         if (row.quotaText.length > 0) {
           Text(row.quotaText)
             .fontSize(12)
@@ -4997,7 +5104,7 @@ struct Index {
             .width('100%')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .padding({ left: 30, top: 2 })
+            .padding({ left: 32, top: 2 })
         }
       }
       .width('100%')
@@ -5010,6 +5117,9 @@ struct Index {
         topRight: 12,
         bottomLeft: row.lastInBlock ? 12 : 0,
         bottomRight: row.lastInBlock ? 12 : 0
+      })
+      .onClick(() => {
+        this.toggleKey(row.groupKey);
       })
     }
   }
@@ -5077,14 +5187,27 @@ struct Index {
             this.subInput = v;
           })
 
-        Button('从订阅链接导入')
-          .width('100%')
-          .height(44)
-          .fontSize(15)
-          .enabled(!this.updatingAll)
-          .onClick(() => {
-            this.importSubscription();
-          })
+        Row({ space: 10 }) {
+          Button('从订阅链接导入')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .enabled(!this.updatingAll)
+            .onClick(() => {
+              this.importSubscription();
+            })
+          // 扫码导入：扫另一台设备分享的节点/订阅二维码
+          Button('扫码导入')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .backgroundColor('#6A4C93')
+            .fontColor('#FFFFFF')
+            .enabled(!this.updatingAll)
+            .onClick(() => {
+              this.scanImport();
+            })
+        }.width('100%')
 
         Text('单条链接').fontSize(14).fontColor('#5A5A5A')
 
@@ -6327,6 +6450,119 @@ struct Index {
     .backgroundColor('#FFFFFF')
   }
 
+  // ---------- 分享面板（复制 / 二维码） ----------
+
+  @Builder
+  sharePanelView() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Button('返回')
+          .width(76)
+          .height(38)
+          .fontSize(14)
+          .backgroundColor('#F0F0F0')
+          .fontColor('#333333')
+          .onClick(() => {
+            this.shareOpen = false;
+          })
+        Text(this.shareTitle)
+          .fontSize(19)
+          .fontWeight(FontWeight.Bold)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+
+      Text(this.shareHint)
+        .fontSize(13)
+        .fontColor('#7A7A7A')
+        .width('100%')
+
+      // 鸿蒙 QRCode 组件内容上限 512 字符，超出会静默截断成半截链接；
+      // 太长就不出码，明确提示改复制，绝不给一个扫出来是错的码。
+      if (this.shareText.length > 0 && this.shareText.length <= 512) {
+        Column() {
+          QRCode(this.shareText)
+            .width(260)
+            .height(260)
+            .color('#000000')
+            .backgroundColor('#FFFFFF')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .padding({ top: 12, bottom: 12 })
+        .backgroundColor('#FFFFFF')
+        .border({ width: 1, color: '#E4E7EC' })
+        .borderRadius(12)
+      } else {
+        Column({ space: 6 }) {
+          Text('内容太长，二维码放不下')
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#8E2F2F')
+          Text('共 ' + String(this.shareText.length) + ' 字符，超过二维码 512 字符上限。' +
+            '请用下面的复制按钮，把链接发到另一台设备粘贴导入；订阅组也可以先复制订阅链接再导入。')
+            .fontSize(13)
+            .fontColor('#7A7A7A')
+            .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(14)
+        .backgroundColor('#FDF1F1')
+        .borderRadius(12)
+      }
+
+      Button(this.shareCopyLabel)
+        .width('100%')
+        .height(46)
+        .fontSize(15)
+        .backgroundColor('#2E7D32')
+        .fontColor('#FFFFFF')
+        .onClick(() => {
+          this.copyText(this.shareText, '已复制');
+        })
+
+      if (this.shareExtraText.length > 0) {
+        Button(this.shareExtraLabel)
+          .width('100%')
+          .height(46)
+          .fontSize(15)
+          .backgroundColor('#0A59F7')
+          .fontColor('#FFFFFF')
+          .onClick(() => {
+            this.copyText(this.shareExtraText, '已复制');
+          })
+      }
+
+      Text('链接里含节点凭据，只发给自己的设备，不要发给不信任的人。')
+        .fontSize(12)
+        .fontColor('#B26A00')
+        .width('100%')
+
+      // 内容预览：核对扫/复制的到底是哪一条；太长只显示开头
+      Scroll() {
+        Text(this.shareText.length > 600 ? this.shareText.substring(0, 600) + '…' : this.shareText)
+          .fontSize(12)
+          .fontColor('#5F6B7A')
+          .width('100%')
+          .wordBreak(WordBreak.BREAK_ALL)
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.Top)
+      .backgroundColor('#F7F8FA')
+      .borderRadius(10)
+      .padding(10)
+    }
+    .padding(16)
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#FFFFFF')
+    .alignItems(HorizontalAlign.Start)
+  }
+
   build() {
     Stack() {
       Column({ space: 8 }) {
@@ -6523,6 +6759,9 @@ struct Index {
             Button('导出').height(34).fontSize(13)
               .backgroundColor('#0A59F7').fontColor('#FFFFFF')
               .onClick(() => { this.batchExportLinks(); })
+            Button('二维码').height(34).fontSize(13)
+              .backgroundColor('#6A4C93').fontColor('#FFFFFF')
+              .onClick(() => { this.openCheckedShare(); })
             Button('删除').height(34).fontSize(13)
               .backgroundColor('#E84026').fontColor('#FFFFFF')
               .onClick(() => { this.batchDelete(); })
@@ -6545,6 +6784,7 @@ struct Index {
                 this.groupHeaderRow(row)
               }
               .width('100%')
+              .swipeAction({ end: (): void => { this.groupSwipe(row) } })
             } else {
               ListItem() {
                 this.moreRow(row)
@@ -6634,6 +6874,11 @@ struct Index {
 
       if (this.groupPanel) {
         this.groupPanelView()
+      }
+
+      // 分享面板放最上层：从列表/多选工具条打开，不能被其它面板盖住
+      if (this.shareOpen) {
+        this.sharePanelView()
       }
     }
     .width('100%')
