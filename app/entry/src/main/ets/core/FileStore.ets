@@ -4,7 +4,7 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { resourceManager } from '@kit.LocalizationKit';
-import { AppScope, AppSettings, Profile, RuleItem, SubQuota } from './Model';
+import { AppScope, AppSettings, Profile, RuleItem, SelectedNode, SubQuota } from './Model';
 
 /** state.json 中由 UI 进程维护的用户意图标记（旧版本文件里没有，按 false 处理）。 */
 interface StateFlag {
@@ -316,6 +316,70 @@ export class FileStore {
 
   static saveProfiles(filesDir: string, profiles: Profile[]): void {
     FileStore.writeText(FileStore.profilesPath(filesDir), JSON.stringify(profiles));
+  }
+
+  /** 最后一次选中节点：独立小文件，只由界面进程读写，不与 profiles.json 抢写。 */
+  static selectedPath(filesDir: string): string {
+    return FileStore.ensureDir(filesDir) + '/selected.json';
+  }
+
+  static loadSelected(filesDir: string): SelectedNode | null {
+    const text: string = FileStore.readText(FileStore.selectedPath(filesDir));
+    if (text.length === 0) {
+      return null;
+    }
+    try {
+      const sel: SelectedNode = JSON.parse(text) as SelectedNode;
+      if (sel === null || sel === undefined) {
+        return null;
+      }
+      // 旧文件/手改文件可能缺字段：缺失一律按空值处理，匹配时自动退到弱身份
+      if (sel.id === undefined || sel.id === null) {
+        sel.id = '';
+      }
+      if (sel.name === undefined || sel.name === null) {
+        sel.name = '';
+      }
+      if (sel.type === undefined || sel.type === null) {
+        sel.type = '';
+      }
+      if (sel.server === undefined || sel.server === null) {
+        sel.server = '';
+      }
+      if (sel.port === undefined || sel.port === null) {
+        sel.port = 0;
+      }
+      if (sel.uuid === undefined || sel.uuid === null) {
+        sel.uuid = '';
+      }
+      if (sel.subId === undefined || sel.subId === null) {
+        sel.subId = '';
+      }
+      if (sel.id.length === 0 && sel.server.length === 0 && sel.name.length === 0) {
+        return null;
+      }
+      return sel;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /** 传 null 表示清空（节点删光时），下次启动不再试图恢复已不存在的节点。 */
+  static saveSelected(filesDir: string, profile: Profile | null): void {
+    if (profile === null) {
+      FileStore.removeFile(FileStore.selectedPath(filesDir));
+      return;
+    }
+    const sel: SelectedNode = {
+      id: profile.id !== undefined ? profile.id : '',
+      name: profile.name !== undefined ? profile.name : '',
+      type: profile.type !== undefined ? profile.type : '',
+      server: profile.server !== undefined ? profile.server : '',
+      port: profile.port !== undefined ? profile.port : 0,
+      uuid: profile.uuid !== undefined ? profile.uuid : '',
+      subId: profile.subId !== undefined ? profile.subId : ''
+    };
+    FileStore.writeText(FileStore.selectedPath(filesDir), JSON.stringify(sel));
   }
 
   /** 分应用代理配置：all=全部走代理，allow=仅选中走代理，block=排除选中。 */

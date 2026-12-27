@@ -5,8 +5,13 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vpnExtension, http, connection } from '@kit.NetworkKit';
 import { PromptAction } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
+// ScanKit 是 HMS 系统模块，公开 OpenHarmony SDK 不带、部分设备/侧载环境运行时也可能缺失。
+// 不能静态 import：页面模块加载时就解析它，缺失时整个 App 启动即闪退（2026-12-26 测试包实测）；
+// ArkTS 又禁止对 Kit 用 import lazy（编译器报错）。改在 scanImport 里动态 import，
+// 只有点「扫码导入」时才加载，失败也只影响扫码本身。类型用 import type（编译期擦除，不触发运行时加载）。
+import type { scanBarcode } from '@kit.ScanKit';
 import { ProxyLink } from '../core/ProxyLink';
-import { Profile, CoreState, DelayBody, DelayReq, DelayRes, RuleItem, AppScope, AppSettings, SubQuota, FetchResult, BackupPayload, RealityProbeReq } from '../core/Model';
+import { Profile, CoreState, DelayBody, DelayReq, DelayRes, RuleItem, AppScope, AppSettings, SubQuota, FetchResult, BackupPayload, RealityProbeReq, SelectedNode } from '../core/Model';
 import { ConfigBuilder } from '../core/ConfigBuilder';
 import { FileStore } from '../core/FileStore';
 import { KeepAliveManager } from '../core/KeepAliveManager';
@@ -422,6 +427,17 @@ struct Index {
   @State gName: string = '';
   @State gUrl: string = '';
 
+  // 分享面板（复制 / 二维码）：单条节点、整组、多选共用一个面板。
+  // shareText 是二维码内容兼主复制内容；shareExtraText 是第二份可复制内容
+  //（订阅组时为整组全部节点链接），为空则不显示第二个复制按钮。
+  @State shareOpen: boolean = false;
+  @State shareTitle: string = '';
+  @State shareHint: string = '';
+  @State shareText: string = '';
+  @State shareCopyLabel: string = '复制链接';
+  @State shareExtraText: string = '';
+  @State shareExtraLabel: string = '';
+
   // Geo 资源管理页：geoip.dat / geosite.dat 大小与修改时间文案、忙碌标志
   @State geoPanel: boolean = false;
   @State geoMsg: string = '';
@@ -433,12 +449,22 @@ struct Index {
   private pollTimer: number = -1;
   /** 系统 VPN 存活校验（state.json 可能残留 running=true） */
   private watchTimer: number = -1;
-  /** groupList 缓存：profiles 引用 + 排序开关 + 数据版本都不变时直接复用 */
+  /** groupList 缓存：profiles 引用 + 排序开关 + 置顶组都不变时直接复用 */
   private cacheProfiles: Profile[] | undefined = undefined;
   private cacheSort: boolean = false;
+  private cachePinned: string | null = null;
   private cacheGroups: NodeGroup[] = [];
+  /**
+   * 冷启动置顶组：恢复上次选中时记下它所在组的 key（手动组为 ''），
+   * 本次会话内这一组永远排第 1 并默认展开，打开就不用往下翻找。
+   * 只在冷启动定一次：会话中途手动切到别的组不立刻跳位（列表会乱跳），
+   * 下次重启再按新的选中节点置顶。null 表示还没定（无节点/未恢复）。
+   */
+  private pinnedGroupKey: string | null = null;
   /** 列表数据源：LazyForEach 按需渲染，几百个节点也只创建屏幕内的行 */
   private dataSource: NodeDataSource = new NodeDataSource();
+  /** 节点列表滚动器：冷启动时把选中节点滚进视野 */
+  private listScroller: ListScroller = new ListScroller();
   /** 节点列表变动后的自动重连互斥，避免连续操作把连接状态搅乱 */
   private reconnecting: boolean = false;
   /** 切换过程中又有新的选择，等这轮完成后再切一次 */
@@ -484,6 +510,8 @@ struct Index {
     if (this.profiles.length === 0) {
       this.seedDefaultNodes();
     }
+    // 冷启动定位：选中组已置顶展开，节点本身排得靠后时再滚到它那一行
+    this.scrollToSelectedSoon();
     // 启动自动更新：开关打开且已有节点时，延迟一拍等首帧渲染后静默拉取全部订阅
     if (this.settings.autoUpdateOnStart && this.profiles.length > 0) {
       setTimeout(() => {
@@ -537,6 +565,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    // 页面销毁前再落一次盘，兜住任何漏调 persistSelected 的路径
+    this.persistSelected();
     if (this.pollTimer >= 0) {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
@@ -752,8 +782,9 @@ struct Index {
     if (list.length > 0) {
       FileStore.saveProfiles(this.filesDir, list);
     }
-    if (this.profiles.length > 0 && this.selected < 0) {
-      this.selected = 0;
+    if (this.selected < 0) {
+      // 冷启动：恢复上次选中的节点，而不是无条件回到第 1 个
+      this.restoreSelected();
     }
     // 分流规则：文件不存在时用默认集初始化并落盘
     const rules: RuleItem[] = FileStore.loadRules(this.filesDir);
@@ -1085,6 +1116,124 @@ struct Index {
     this.bump();
   }
 
+  /**
+   * 把当前选中节点身份落盘（selected.json），重启后按身份恢复。
+   * 以前 selected 只活在内存里，冷启动 reload() 无条件设回 0，
+   * 所以每次重启都回到列表第 1 个（通常是手动组第 1 个）。
+   * 各改动 selected 的流程收尾都要调一次；点选与连接是主路径。
+   */
+  private persistSelected(): void {
+    if (this.filesDir.length === 0) {
+      return;
+    }
+    if (this.selected >= 0 && this.selected < this.profiles.length) {
+      FileStore.saveSelected(this.filesDir, this.profiles[this.selected]);
+    } else {
+      FileStore.saveSelected(this.filesDir, null);
+    }
+  }
+
+  /**
+   * 冷启动恢复上次选中：按落盘身份在当前列表里找回下标。
+   * 找不到（节点已被删/订阅换了地址）才回退第 1 个，并把回退结果落盘，
+   * 免得下次启动还拿着已失效的身份反复找。
+   */
+  private restoreSelected(): void {
+    if (this.profiles.length === 0) {
+      this.selected = -1;
+      return;
+    }
+    const sel: SelectedNode | null = FileStore.loadSelected(this.filesDir);
+    if (sel !== null) {
+      const prev: Profile = new Profile();
+      prev.id = sel.id;
+      prev.name = sel.name;
+      prev.type = sel.type;
+      prev.server = sel.server;
+      prev.port = sel.port;
+      prev.uuid = sel.uuid;
+      prev.subId = sel.subId;
+      const hit: number = this.findProfileByIdentity(this.profiles, prev);
+      if (hit >= 0) {
+        this.selected = hit;
+        this.revealSelectedGroup();
+        return;
+      }
+    }
+    this.selected = 0;
+    this.revealSelectedGroup();
+    this.persistSelected();
+  }
+
+  /**
+   * 恢复选中后把所在分组置顶、展开、分页放够，让高亮节点一打开就看得见：
+   * 订阅组超过 8 个默认收起、每组默认只渲染 80 个，不展开的话
+   * 节点明明恢复了，用户却看不到，会以为还是没记住；
+   * 组排在后面还要往下翻，所以冷启动时这一组直接排第 1（见 pinnedGroupKey）。
+   */
+  private revealSelectedGroup(): void {
+    if (this.selected < 0 || this.selected >= this.profiles.length) {
+      return;
+    }
+    const key: string = this.profiles[this.selected].subId !== undefined ?
+      this.profiles[this.selected].subId : '';
+    this.pinnedGroupKey = key;
+    if (this.openedKeys.indexOf(key) < 0) {
+      this.openedKeys = this.openedKeys.concat([key]);
+    }
+    if (this.closedKeys.indexOf(key) >= 0) {
+      this.closedKeys = this.closedKeys.filter((k: string) => k !== key);
+    }
+    // 分页要覆盖的是「显示顺序」里的位置：组内默认按延迟排，
+    // 只按 profiles 原顺序数，选中节点可能排在 80 名开外却没被渲染出来。
+    const cur: Profile = this.profiles[this.selected];
+    const curKey: number = (cur.delay >= 0 && cur.speed !== 0) ? cur.delay : 999999;
+    let pos: number = 0;
+    for (let i = 0; i < this.profiles.length; i++) {
+      if (i === this.selected) {
+        continue;
+      }
+      const sub: string = this.profiles[i].subId !== undefined ? this.profiles[i].subId : '';
+      if (sub !== key) {
+        continue;
+      }
+      if (!this.sortByDelay) {
+        if (i < this.selected) {
+          pos++;
+        }
+        continue;
+      }
+      const p: Profile = this.profiles[i];
+      const k: number = (p.delay >= 0 && p.speed !== 0) ? p.delay : 999999;
+      if (k < curKey || (k === curKey && i < this.selected)) {
+        pos++;
+      }
+    }
+    if (pos >= Index.PAGE_SIZE) {
+      this.groupPage.set(key, pos + 1);
+    }
+  }
+
+  /**
+   * 冷启动把选中节点滚进视野：置顶组展开后，节点在组里排得靠后
+   * （比如第 30 个）时首屏还是看不到。排在前几行就不滚，
+   * 免得把组头顶出屏幕；靠后才滚到屏幕中间。延迟一拍等列表布局好。
+   */
+  private scrollToSelectedSoon(): void {
+    if (this.selected < 0 || this.selected >= this.profiles.length) {
+      return;
+    }
+    setTimeout(() => {
+      const row: number = this.dataSource.indexOfNode(this.selected);
+      if (row >= 8) {
+        try {
+          this.listScroller.scrollToIndex(row, false, ScrollAlign.CENTER);
+        } catch (err) {
+        }
+      }
+    }, 350);
+  }
+
   /** 数据变了：版本号 +1 让分组缓存失效，并重建列表数据源。 */
   bump(): void {
     this.stamp = this.stamp + 1;
@@ -1097,6 +1246,11 @@ struct Index {
    */
   selectNode(nodeIndex: number, fromFailover: boolean = false): void {
     if (nodeIndex === this.selected || nodeIndex < 0) {
+      // 点的正是当前节点（比如首次启动默认第 1 个）：也落盘一次，
+      // 让「我选的就是它」成为下次启动的恢复依据
+      if (nodeIndex >= 0) {
+        this.persistSelected();
+      }
       return;
     }
     if (!fromFailover) {
@@ -1110,6 +1264,8 @@ struct Index {
       this.speedInfo = '';
     }
     this.selected = nodeIndex;
+    // 立刻落盘：不等连接/退出，选完直接杀进程重启也要记得住
+    this.persistSelected();
     this.dataSource.markSelected(prev, false);
     this.dataSource.markSelected(nodeIndex, true);
     // 已经连着的时候点了别的节点：直接切过去，别再让用户自己停一次开一次
@@ -1212,9 +1368,15 @@ struct Index {
     return rows;
   }
 
-  /** 按 subId 归组：手动节点一组，每个订阅链接一组。结果按 profiles 引用缓存，避免每秒重绘都重算一遍。 */
+  /**
+   * 按 subId 归组：手动节点一组，每个订阅链接一组。
+   * 冷启动时选中节点所在组（pinnedGroupKey）排第 1，其余保持原顺序：
+   * 手动组在前、订阅组按首次出现顺序。结果按 profiles 引用缓存，
+   * 避免每秒重绘都重算一遍。
+   */
   groupList(): NodeGroup[] {
-    if (this.cacheProfiles === this.profiles && this.cacheSort === this.sortByDelay) {
+    if (this.cacheProfiles === this.profiles && this.cacheSort === this.sortByDelay &&
+      this.cachePinned === this.pinnedGroupKey) {
       return this.cacheGroups;
     }
     const manual: NodeGroup = new NodeGroup();
@@ -1260,8 +1422,21 @@ struct Index {
       this.sortIndices(item);
       result.push(item);
     });
+    // 冷启动置顶：选中节点所在组提到最前面（手动组 key 为 ''，同样适用）。
+    // 组已被删/订阅没了就找不到，保持原顺序，不硬凑。
+    if (this.pinnedGroupKey !== null && result.length > 1) {
+      for (let i = 1; i < result.length; i++) {
+        if (result[i].key === this.pinnedGroupKey) {
+          const pinned: NodeGroup = result[i];
+          result.splice(i, 1);
+          result.unshift(pinned);
+          break;
+        }
+      }
+    }
     this.cacheProfiles = this.profiles;
     this.cacheSort = this.sortByDelay;
+    this.cachePinned = this.pinnedGroupKey;
     this.cacheGroups = result;
     return result;
   }
@@ -1441,6 +1616,7 @@ struct Index {
       this.selected = hit >= 0 ? hit : -1;
     }
     this.saveAll(list);
+    this.persistSelected();
     this.cacheProfiles = undefined;
     this.cacheGroups = [];
     this.bump();
@@ -1481,6 +1657,7 @@ struct Index {
     this.saveGroupNames();
     FileStore.saveSubQuota(this.filesDir, this.subQuota);
     this.selected = -1;
+    this.persistSelected();
     this.cacheProfiles = undefined;
     this.cacheGroups = [];
     this.bump();
@@ -1802,6 +1979,7 @@ struct Index {
     if (this.selected < 0 && list.length > 0) {
       this.selected = 0;
     }
+    this.persistSelected();
     if (added > 0) {
       this.drawerOpen = false;
       this.toast.showToast({ message: '导入 ' + added + ' 个节点' });
@@ -1821,25 +1999,182 @@ struct Index {
     });
   }
 
-  /** 复制节点分享链接到剪贴板；原始 link 缺失时按字段现场重建。 */
-  copyLink(index: number): void {
-    const p: Profile = this.profiles[index];
-    let link: string = p.link;
-    if (link.length === 0) {
-      try {
-        link = ProxyLink.toLink(p);
-      } catch (err) {
-        this.toast.showToast({ message: '该节点无法生成链接' });
-        return;
-      }
+  /** 节点的分享链接；原始 link 缺失时按字段现场重建，生成不了返回空串。 */
+  linkOf(p: Profile): string {
+    if (p.link.length > 0) {
+      return p.link;
     }
+    try {
+      return ProxyLink.toLink(p);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /** 把任意文本放进剪贴板并提示（链接含凭据，只进剪贴板、不落日志）。 */
+  copyText(text: string, doneMsg: string): void {
+    if (text.length === 0) {
+      this.toast.showToast({ message: '没有可复制的内容' });
+      return;
+    }
+    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    pasteboard.getSystemPasteboard().setDataSync(data);
+    this.toast.showToast({ message: doneMsg });
+  }
+
+  /** 复制节点分享链接到剪贴板。 */
+  copyLink(index: number): void {
+    const link: string = this.linkOf(this.profiles[index]);
     if (link.length === 0) {
       this.toast.showToast({ message: '该节点无法生成链接' });
       return;
     }
-    const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, link);
-    pasteboard.getSystemPasteboard().setDataSync(data);
-    this.toast.showToast({ message: '链接已复制' });
+    this.copyText(link, '链接已复制');
+  }
+
+  /** 一组（或一批）节点的全部链接，一行一条；返回 [拼好的文本, 无法生成的条数]。 */
+  linksOf(indices: number[]): string[] {
+    const lines: string[] = [];
+    let failed: number = 0;
+    indices.forEach((i: number) => {
+      const link: string = this.linkOf(this.profiles[i]);
+      if (link.length > 0) {
+        lines.push(link);
+      } else {
+        failed = failed + 1;
+      }
+    });
+    return [lines.join('\n'), String(failed)];
+  }
+
+  /** 打开分享面板：二维码 + 复制。extraText 非空时再给一个复制按钮。 */
+  openShare(title: string, hint: string, text: string, copyLabel: string,
+    extraText: string = '', extraLabel: string = ''): void {
+    this.shareTitle = title;
+    this.shareHint = hint;
+    this.shareText = text;
+    this.shareCopyLabel = copyLabel;
+    this.shareExtraText = extraText;
+    this.shareExtraLabel = extraLabel;
+    this.shareOpen = true;
+  }
+
+  /** 单条节点分享：二维码就是这条配置的分享链接。 */
+  openNodeShare(index: number): void {
+    const p: Profile = this.profiles[index];
+    const link: string = this.linkOf(p);
+    if (link.length === 0) {
+      this.toast.showToast({ message: '该节点无法生成链接' });
+      return;
+    }
+    this.openShare(p.name, '用另一台设备的客户端扫码即可导入这条配置；也可以复制链接粘贴导入。',
+      link, '复制这条链接');
+  }
+
+  /**
+   * 整组分享：订阅组的二维码是订阅链接（扫码后整组一起导入、还能继续更新），
+   * 另外可复制整组全部节点链接；手动组没有订阅链接，复制/二维码都是整组链接本身。
+   */
+  openGroupShare(key: string, title: string): void {
+    const group: NodeGroup | undefined = this.nodeGroupByKey(key);
+    const indices: number[] = group !== undefined ? group.indices : [];
+    const packed: string[] = this.linksOf(indices);
+    const allLinks: string = packed[0];
+    const failed: number = Number.parseInt(packed[1]);
+    const failNote: string = failed > 0 ? '（' + String(failed) + ' 条无法生成链接，已跳过）' : '';
+    if (key.toLowerCase().startsWith('https://')) {
+      this.openShare(title,
+        '二维码是这个分组的订阅链接，另一台设备扫码后整组节点一起导入，之后还能更新订阅。' + failNote,
+        key, '复制订阅链接',
+        allLinks, '复制整组 ' + String(indices.length - failed) + ' 条节点链接');
+      return;
+    }
+    if (allLinks.length === 0) {
+      this.toast.showToast({ message: '这一组还没有可分享的节点' });
+      return;
+    }
+    this.openShare(title,
+      '手动分组没有订阅链接：二维码和复制的都是整组 ' + String(indices.length - failed) +
+        ' 条节点链接，一行一条。' + failNote,
+      allLinks, '复制整组链接');
+  }
+
+  /** 多选分享：勾选节点的链接拼一起，够短出二维码，太长就复制。 */
+  openCheckedShare(): void {
+    const indices: number[] = this.checkedIndices();
+    if (indices.length === 0) {
+      this.toast.showToast({ message: '未勾选节点' });
+      return;
+    }
+    const packed: string[] = this.linksOf(indices);
+    if (packed[0].length === 0) {
+      this.toast.showToast({ message: '勾选节点无可用链接' });
+      return;
+    }
+    this.openShare('已选 ' + String(indices.length) + ' 个节点',
+      '二维码/复制内容是勾选节点的链接，一行一条，另一台设备扫码或粘贴即可导入。',
+      packed[0], '复制这些链接');
+  }
+
+  /**
+   * 扫码导入：拉起系统扫码界面（无需相机权限），扫到的内容按类型分流——
+   * 订阅链接走订阅导入，节点链接（含多行）走文本导入。
+   */
+  async scanImport(): Promise<void> {
+    let value: string = '';
+    try {
+      const scanKit = await import('@kit.ScanKit');
+      const options: scanBarcode.ScanOptions = {
+        scanTypes: [scanKit.scanCore.ScanType.QR_CODE],
+        enableAlbum: true
+      };
+      const result =
+        await scanKit.scanBarcode.startScanForResult(getContext(this) as common.Context, options);
+      value = result.originalValue !== undefined ? result.originalValue.trim() : '';
+    } catch (err) {
+      // 用户取消扫码也会走到这里，不当故障报
+      this.toast.showToast({ message: '未扫到内容' });
+      return;
+    }
+    if (value.length === 0) {
+      this.toast.showToast({ message: '未扫到内容' });
+      return;
+    }
+    const lower: string = value.toLowerCase();
+    const nodeSchemes: string[] = ['vmess://', 'vless://', 'ss://', 'trojan://',
+      'hysteria2://', 'hy2://', 'tuic://', 'anytls://', 'socks5://', 'socks://'];
+    let isNode: boolean = value.indexOf('\n') >= 0;
+    nodeSchemes.forEach((scheme: string) => {
+      if (lower.startsWith(scheme)) {
+        isNode = true;
+      }
+    });
+    // https:// 的 authority 里带 userinfo（user:pass@host）的是 http 代理节点，不是订阅
+    if (!isNode && lower.startsWith('https://')) {
+      let authority: string = value.substring('https://'.length);
+      let cut: number = authority.length;
+      ['/', '?', '#'].forEach((mark: string) => {
+        const at: number = authority.indexOf(mark);
+        if (at >= 0 && at < cut) {
+          cut = at;
+        }
+      });
+      authority = authority.substring(0, cut);
+      if (authority.indexOf('@') > 0) {
+        isNode = true;
+      }
+    }
+    if (isNode) {
+      this.linkInput = value;
+      this.importFromText();
+      return;
+    }
+    if (lower.startsWith('https://')) {
+      this.subInput = value;
+      this.importSubscription();
+      return;
+    }
+    this.toast.showToast({ message: '扫到的内容不是节点或订阅链接' });
   }
 
   /** 带响应头的 GET：httpGet 的底层版本，订阅配额解析需要读 subscription-userinfo 头。 */
@@ -2444,16 +2779,63 @@ struct Index {
         this.selected = 0;
       }
     }
+    // 订阅重拉换了节点 id，落盘身份要跟着刷新，下次启动才找得回
+    this.persistSelected();
     return added;
   }
 
   /**
-   * 在新列表里按节点身份找回原选中项：优先 server+port+uuid，退到 server+port，再退到 name；找不到返回 -1。
+   * 在新列表里按节点身份找回原选中项，找不到返回 -1。匹配从强到弱：
+   * id 精确 → 同分组(subId)+server+port+uuid(+name) → server+port+uuid(+name)
+   * → 同分组+server+port+name → server+port → 同分组+name → name。
+   * 带 subId 的档位排前面：同一个节点常在手动组和订阅组各存一份，
+   * 只按 server 匹配会先撞上手动组那份，重启又「回到手动第 1 个」。
+   * 订阅重拉会换 id，所以 id 档落空后靠 subId+地址档找回。
    */
   private findProfileByIdentity(list: Profile[], prev: Profile): number {
+    const prevSub: string = prev.subId !== undefined ? prev.subId : '';
+    if (prev.id !== undefined && prev.id.length > 0) {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id === prev.id) {
+          return i;
+        }
+      }
+    }
+    // 同分组 + server+port+uuid，名字也对上的优先
+    for (let i = 0; i < list.length; i++) {
+      const p: Profile = list[i];
+      const sub: string = p.subId !== undefined ? p.subId : '';
+      if (sub === prevSub && p.server === prev.server && p.port === prev.port &&
+        (p.uuid || '') === (prev.uuid || '') && p.name === prev.name) {
+        return i;
+      }
+    }
+    for (let i = 0; i < list.length; i++) {
+      const p: Profile = list[i];
+      const sub: string = p.subId !== undefined ? p.subId : '';
+      if (sub === prevSub && p.server === prev.server && p.port === prev.port &&
+        (p.uuid || '') === (prev.uuid || '')) {
+        return i;
+      }
+    }
+    for (let i = 0; i < list.length; i++) {
+      const p: Profile = list[i];
+      if (p.server === prev.server && p.port === prev.port &&
+        (p.uuid || '') === (prev.uuid || '') && p.name === prev.name) {
+        return i;
+      }
+    }
     for (let i = 0; i < list.length; i++) {
       const p: Profile = list[i];
       if (p.server === prev.server && p.port === prev.port && (p.uuid || '') === (prev.uuid || '')) {
+        return i;
+      }
+    }
+    // uuid 变了（订阅换凭据）：同分组同地址同名仍认作同一个节点
+    for (let i = 0; i < list.length; i++) {
+      const p: Profile = list[i];
+      const sub: string = p.subId !== undefined ? p.subId : '';
+      if (sub === prevSub && p.server === prev.server && p.port === prev.port && p.name === prev.name) {
         return i;
       }
     }
@@ -2463,9 +2845,17 @@ struct Index {
         return i;
       }
     }
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].name === prev.name) {
-        return i;
+    if (prev.name !== undefined && prev.name.length > 0) {
+      for (let i = 0; i < list.length; i++) {
+        const sub: string = list[i].subId !== undefined ? list[i].subId : '';
+        if (sub === prevSub && list[i].name === prev.name) {
+          return i;
+        }
+      }
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].name === prev.name) {
+          return i;
+        }
       }
     }
     return -1;
@@ -2752,6 +3142,7 @@ struct Index {
           this.selected = hit >= 0 ? hit : 0;
         }
         this.saveAll(list);
+        this.persistSelected();
         // 一次重连判定，语义与 applySubContent 一致：
         // 仅 server+port 或 name 命中说明凭据变了，仍需重连
         if (prev !== undefined) {
@@ -2922,6 +3313,8 @@ struct Index {
         this.selected = list.length - 1;
       }
     }
+    this.persistSelected();
+    this.bump();
     this.toast.showToast({ message: '已删除' });
     this.reconnectSoon();
   }
@@ -3082,6 +3475,7 @@ struct Index {
         this.selected = list.length - 1;
       }
     }
+    this.persistSelected();
     this.checkedIds.clear();
     this.checkedCount = 0;
     this.multiMode = false;
@@ -3253,6 +3647,8 @@ struct Index {
       p.name = wanted;
     }
     this.saveAll(list);
+    // 编辑的正是选中节点时地址/名字可能已变，落盘身份同步刷新
+    this.persistSelected();
     this.closeEdit();
     this.toast.showToast({ message: isNew ? '已添加节点' : '已保存修改' });
     this.reconnectSoon();
@@ -3896,6 +4292,7 @@ struct Index {
     if (this.selected < 0 && list.length > 0) {
       this.selected = 0;
     }
+    this.persistSelected();
 
     this.groupPage.clear();
     this.openedKeys = [];
@@ -4337,6 +4734,8 @@ struct Index {
       this.toast.showToast({ message: '请先选择一个节点' });
       return;
     }
+    // 连接兜底落盘：不管选中是经哪条路径变的，真正连的这个就是下次恢复的
+    this.persistSelected();
     // 用户主动发起连接：清除「主动停止」标记并允许立即申请长时任务。
     // 自动恢复（fromRecover=true）不改该标记，其前提是 canAutoRecover() 已放行。
     if (!fromRecover) {
@@ -4701,40 +5100,44 @@ struct Index {
     .alignItems(HorizontalAlign.Start)
   }
 
-  // 左滑露出的操作：编辑 / 删除；平时不占位，避免点选节点时误触
+  // 左滑操作按钮：小图标 + 10 号小字，宽 48。原来纯文字按钮 56~76 宽，
+  // 一组 6 个共 336vp，左滑区放不下被挤压，胶囊圆角把按钮挤成圆圈、字变省略号。
+  // 图标按钮 6 个共 288vp 放得下；type 必须 Normal，否则胶囊型忽略 borderRadius(0)。
+  @Builder
+  swipeBtn(icon: Resource, label: string, color: string, action: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Column({ space: 2 }) {
+        Image(icon).width(22).height(22).objectFit(ImageFit.Contain)
+        Text(label).fontSize(10).fontColor('#FFFFFF').maxLines(1)
+      }
+      .justifyContent(FlexAlign.Center)
+    }
+    .height('100%')
+    .width(48)
+    .padding({ left: 0, right: 0, top: 0, bottom: 0 })
+    .borderRadius(0)
+    .backgroundColor(color)
+    .onClick(() => {
+      action();
+    })
+  }
+
+  // 左滑露出的操作：复制 / 二维码 / 编辑 / 删除；平时不占位，避免点选节点时误触
   @Builder
   nodeSwipe(index: number) {
     Row() {
-      Button('复制')
-        .height('100%')
-        .width(92)
-        .fontSize(15)
-        .borderRadius(0)
-        .backgroundColor('#2E7D32')
-        .fontColor('#FFFFFF')
-        .onClick(() => {
-          this.copyLink(index);
-        })
-      Button('编辑')
-        .height('100%')
-        .width(92)
-        .fontSize(15)
-        .borderRadius(0)
-        .backgroundColor('#0A59F7')
-        .fontColor('#FFFFFF')
-        .onClick(() => {
-          this.openEdit(index);
-        })
-      Button('删除')
-        .height('100%')
-        .width(92)
-        .fontSize(15)
-        .borderRadius(0)
-        .backgroundColor('#E84026')
-        .fontColor('#FFFFFF')
-        .onClick(() => {
-          this.removeProfile(index);
-        })
+      this.swipeBtn($r('app.media.ic_copy_w'), '复制', '#2E7D32', () => {
+        this.copyLink(index);
+      })
+      this.swipeBtn($r('app.media.ic_qr_w'), '二维码', '#6A4C93', () => {
+        this.openNodeShare(index);
+      })
+      this.swipeBtn($r('app.media.ic_pencil_w'), '编辑', '#0A59F7', () => {
+        this.openEdit(index);
+      })
+      this.swipeBtn($r('app.media.ic_trash_w'), '删除', '#E84026', () => {
+        this.removeProfile(index);
+      })
     }
     .height('100%')
   }
@@ -4829,167 +5232,97 @@ struct Index {
     })
   }
 
+  // 组头左滑露出的操作：平时不占位，组名给足宽度不再被按钮挤成省略号。
+  // 手动组：搜索 / 测速 / 分享；订阅组再加改名 / 更新 / 删除。
+  @Builder
+  groupSwipe(row: NodeRow) {
+    Row() {
+      this.swipeBtn($r('app.media.ic_search_w'), '搜索', '#546E7A', () => {
+        this.openGroupSearch(row.groupKey, row.groupTitle);
+      })
+      if (row.groupKey.length > 0) {
+        this.swipeBtn($r('app.media.ic_pencil_w'), '改名', '#0A59F7', () => {
+          this.openRename(row.groupKey);
+        })
+        this.swipeBtn($r('app.media.ic_refresh_w'), '更新', '#2E7D32', () => {
+          this.refreshGroup(row.groupKey);
+        })
+      }
+      this.swipeBtn($r('app.media.ic_bolt_w'), '测速', '#F57C00', () => {
+        this.testGroupByKey(row.groupKey);
+      })
+      this.swipeBtn($r('app.media.ic_share_w'), '分享', '#6A4C93', () => {
+        this.openGroupShare(row.groupKey, row.groupTitle);
+      })
+      if (row.groupKey.length > 0) {
+        this.swipeBtn($r('app.media.ic_trash_w'), '删除', '#E84026', () => {
+          this.deleteGroup(row.groupKey);
+        })
+      }
+    }
+    .height('100%')
+  }
+
   @Builder
   groupHeaderRow(row: NodeRow) {
-    // 手动节点组只放「搜索 + 测速」，压成一行；订阅组要放搜索/改名/更新/测速/删除，
-    // 标题给足宽度，按钮统一 30，免得被挤成「订阅 · …」看不全
+    // 组头只留展开箭头 + 组名 + 个数，操作全部左滑出现（见 groupSwipe），
+    // 名字最多两行完整显示，不再被一排按钮覆盖。
     if (row.groupKey.length === 0) {
-      Row({ space: 10 }) {
+      Row({ space: 8 }) {
         Text(row.groupOpen ? '▾' : '▸')
           .fontSize(20)
           .fontColor('#2E2E2E')
           .height(34)
           .width(24)
           .textAlign(TextAlign.Center)
-          .onClick(() => {
-            this.toggleKey(row.groupKey);
-          })
         Text(row.groupTitle)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
           .fontColor('#2E2E2E')
           .layoutWeight(1)
-          .maxLines(1)
+          .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .onClick(() => {
-            this.toggleKey(row.groupKey);
-          })
         Text(String(row.groupCount) + ' 个')
           .fontSize(13)
           .fontColor('#5F6B7A')
-        // 搜索：节点多的时候按名字/服务器找
-        Row() {
-          Image($r('app.media.ic_search')).width(20).height(20).objectFit(ImageFit.Contain)
-        }
-        .width(36)
-        .height(36)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor('#F1F5FF')
-        .borderRadius(18)
-        .border({ width: 1, color: '#DCE7FF' })
-        .onClick(() => {
-          this.openGroupSearch(row.groupKey, row.groupTitle);
-        })
-        Row() {
-          Image($r('app.media.ic_bolt')).width(20).height(20).objectFit(ImageFit.Contain)
-        }
-        .width(36)
-        .height(36)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor('#D8E6FF')
-        .borderRadius(18)
-        .border({ width: 1, color: '#C2D8FF' })
-        .onClick(() => {
-          this.testGroupByKey(row.groupKey);
-        })
+        Text('左滑 ›')
+          .fontSize(11)
+          .fontColor('#9AA5B1')
       }
       .width('100%')
       .padding({ left: 4, right: 8, top: 8, bottom: 6 })
       .margin({ top: 10 })
+      .onClick(() => {
+        this.toggleKey(row.groupKey);
+      })
     } else {
       Column() {
-        Row({ space: 4 }) {
+        Row({ space: 8 }) {
           Text(row.groupOpen ? '▾' : '▸')
             .fontSize(20)
             .fontColor('#2E2E2E')
             .height(34)
             .width(24)
             .textAlign(TextAlign.Center)
-            .onClick(() => {
-              this.toggleKey(row.groupKey);
-            })
           Text(row.groupTitle)
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor('#2E2E2E')
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .maxFontScale(1)
-            .onClick(() => {
-              this.toggleKey(row.groupKey);
-            })
           Text((this.sortByDelay && row.groupCount > 1 ? '↓ ' : '') +
             String(row.groupCount) + ' 个')
             .fontSize(12)
             .fontColor(this.sortByDelay && row.groupCount > 1 ? '#2E7D32' : '#5F6B7A')
-            .onClick(() => {
-              this.toggleKey(row.groupKey);
-            })
-
-          // 搜索：放大镜，只搜这一组，进去后可切「全部」
-          Row() {
-            Image($r('app.media.ic_search')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#D8E6FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#C2D8FF' })
-          .onClick(() => {
-            this.openGroupSearch(row.groupKey, row.groupTitle);
-          })
-
-          // 改名：铅笔（描边轮廓 + 笔尖分界线）
-          Row() {
-            Image($r('app.media.ic_pencil')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#F1F5FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#DCE7FF' })
-          .onClick(() => {
-            this.openRename(row.groupKey);
-          })
-
-          // 更新：半圆箭头
-          Row() {
-            Image($r('app.media.ic_refresh')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#F1F5FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#DCE7FF' })
-          .onClick(() => {
-            this.refreshGroup(row.groupKey);
-          })
-
-          // 测速：闪电
-          Row() {
-            Image($r('app.media.ic_bolt')).width(18).height(18).objectFit(ImageFit.Contain)
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#D8E6FF')
-          .borderRadius(15)
-          .border({ width: 1, color: '#C2D8FF' })
-          .onClick(() => {
-            this.testGroupByKey(row.groupKey);
-          })
-
-          // 删除整组：红色 ✕，先弹确认再删
-          Row() {
-            Text('✕').fontSize(15).fontColor('#C62828')
-          }
-          .width(30)
-          .height(30)
-          .justifyContent(FlexAlign.Center)
-          .backgroundColor('#FDECEA')
-          .borderRadius(15)
-          .border({ width: 1, color: '#F5C6C2' })
-          .onClick(() => {
-            this.deleteGroup(row.groupKey);
-          })
+          Text('左滑 ›')
+            .fontSize(11)
+            .fontColor('#9AA5B1')
         }
         .width('100%')
 
-        // 订阅配额/到期第二行：无配额信息（手动组或订阅未返回）时不占位
+        // 订阅配额/到期第二行：无配额信息时不占位
         if (row.quotaText.length > 0) {
           Text(row.quotaText)
             .fontSize(12)
@@ -4997,7 +5330,7 @@ struct Index {
             .width('100%')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .padding({ left: 30, top: 2 })
+            .padding({ left: 32, top: 2 })
         }
       }
       .width('100%')
@@ -5010,6 +5343,9 @@ struct Index {
         topRight: 12,
         bottomLeft: row.lastInBlock ? 12 : 0,
         bottomRight: row.lastInBlock ? 12 : 0
+      })
+      .onClick(() => {
+        this.toggleKey(row.groupKey);
       })
     }
   }
@@ -5077,14 +5413,27 @@ struct Index {
             this.subInput = v;
           })
 
-        Button('从订阅链接导入')
-          .width('100%')
-          .height(44)
-          .fontSize(15)
-          .enabled(!this.updatingAll)
-          .onClick(() => {
-            this.importSubscription();
-          })
+        Row({ space: 10 }) {
+          Button('从订阅链接导入')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .enabled(!this.updatingAll)
+            .onClick(() => {
+              this.importSubscription();
+            })
+          // 扫码导入：扫另一台设备分享的节点/订阅二维码
+          Button('扫码导入')
+            .layoutWeight(1)
+            .height(44)
+            .fontSize(15)
+            .backgroundColor('#6A4C93')
+            .fontColor('#FFFFFF')
+            .enabled(!this.updatingAll)
+            .onClick(() => {
+              this.scanImport();
+            })
+        }.width('100%')
 
         Text('单条链接').fontSize(14).fontColor('#5A5A5A')
 
@@ -6327,6 +6676,119 @@ struct Index {
     .backgroundColor('#FFFFFF')
   }
 
+  // ---------- 分享面板（复制 / 二维码） ----------
+
+  @Builder
+  sharePanelView() {
+    Column({ space: 12 }) {
+      Row({ space: 8 }) {
+        Button('返回')
+          .width(76)
+          .height(38)
+          .fontSize(14)
+          .backgroundColor('#F0F0F0')
+          .fontColor('#333333')
+          .onClick(() => {
+            this.shareOpen = false;
+          })
+        Text(this.shareTitle)
+          .fontSize(19)
+          .fontWeight(FontWeight.Bold)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+
+      Text(this.shareHint)
+        .fontSize(13)
+        .fontColor('#7A7A7A')
+        .width('100%')
+
+      // 鸿蒙 QRCode 组件内容上限 512 字符，超出会静默截断成半截链接；
+      // 太长就不出码，明确提示改复制，绝不给一个扫出来是错的码。
+      if (this.shareText.length > 0 && this.shareText.length <= 512) {
+        Column() {
+          QRCode(this.shareText)
+            .width(260)
+            .height(260)
+            .color('#000000')
+            .backgroundColor('#FFFFFF')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .padding({ top: 12, bottom: 12 })
+        .backgroundColor('#FFFFFF')
+        .border({ width: 1, color: '#E4E7EC' })
+        .borderRadius(12)
+      } else {
+        Column({ space: 6 }) {
+          Text('内容太长，二维码放不下')
+            .fontSize(16)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#8E2F2F')
+          Text('共 ' + String(this.shareText.length) + ' 字符，超过二维码 512 字符上限。' +
+            '请用下面的复制按钮，把链接发到另一台设备粘贴导入；订阅组也可以先复制订阅链接再导入。')
+            .fontSize(13)
+            .fontColor('#7A7A7A')
+            .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(14)
+        .backgroundColor('#FDF1F1')
+        .borderRadius(12)
+      }
+
+      Button(this.shareCopyLabel)
+        .width('100%')
+        .height(46)
+        .fontSize(15)
+        .backgroundColor('#2E7D32')
+        .fontColor('#FFFFFF')
+        .onClick(() => {
+          this.copyText(this.shareText, '已复制');
+        })
+
+      if (this.shareExtraText.length > 0) {
+        Button(this.shareExtraLabel)
+          .width('100%')
+          .height(46)
+          .fontSize(15)
+          .backgroundColor('#0A59F7')
+          .fontColor('#FFFFFF')
+          .onClick(() => {
+            this.copyText(this.shareExtraText, '已复制');
+          })
+      }
+
+      Text('链接里含节点凭据，只发给自己的设备，不要发给不信任的人。')
+        .fontSize(12)
+        .fontColor('#B26A00')
+        .width('100%')
+
+      // 内容预览：核对扫/复制的到底是哪一条；太长只显示开头
+      Scroll() {
+        Text(this.shareText.length > 600 ? this.shareText.substring(0, 600) + '…' : this.shareText)
+          .fontSize(12)
+          .fontColor('#5F6B7A')
+          .width('100%')
+          .wordBreak(WordBreak.BREAK_ALL)
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.Top)
+      .backgroundColor('#F7F8FA')
+      .borderRadius(10)
+      .padding(10)
+    }
+    .padding(16)
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#FFFFFF')
+    .alignItems(HorizontalAlign.Start)
+  }
+
   build() {
     Stack() {
       Column({ space: 8 }) {
@@ -6523,6 +6985,9 @@ struct Index {
             Button('导出').height(34).fontSize(13)
               .backgroundColor('#0A59F7').fontColor('#FFFFFF')
               .onClick(() => { this.batchExportLinks(); })
+            Button('二维码').height(34).fontSize(13)
+              .backgroundColor('#6A4C93').fontColor('#FFFFFF')
+              .onClick(() => { this.openCheckedShare(); })
             Button('删除').height(34).fontSize(13)
               .backgroundColor('#E84026').fontColor('#FFFFFF')
               .onClick(() => { this.batchDelete(); })
@@ -6531,7 +6996,7 @@ struct Index {
           .padding({ left: 4, right: 4, top: 8, bottom: 4 })
         }
 
-        List({ space: 0 }) {
+        List({ space: 0, scroller: this.listScroller }) {
           // LazyForEach：只创建屏幕内可见的行，几百个节点也不会拖慢主线程
           LazyForEach(this.dataSource, (row: NodeRow) => {
             if (row.kind === 1) {
@@ -6545,6 +7010,7 @@ struct Index {
                 this.groupHeaderRow(row)
               }
               .width('100%')
+              .swipeAction({ end: (): void => { this.groupSwipe(row) } })
             } else {
               ListItem() {
                 this.moreRow(row)
@@ -6634,6 +7100,11 @@ struct Index {
 
       if (this.groupPanel) {
         this.groupPanelView()
+      }
+
+      // 分享面板放最上层：从列表/多选工具条打开，不能被其它面板盖住
+      if (this.shareOpen) {
+        this.sharePanelView()
       }
     }
     .width('100%')

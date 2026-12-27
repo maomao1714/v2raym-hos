@@ -95,6 +95,21 @@ export class Profile {
   subId: string = '';   // 来源订阅链接，空表示手动/内置
 }
 
+/**
+ * 最后一次选中节点的身份，落盘 selected.json，重启后按身份找回。
+ * 不只存下标：订阅更新/删除节点后下标会漂移；也不只存 id：
+ * 订阅重拉会给节点换新 id。subId 用来区分手动组与订阅组里的同名同址节点。
+ */
+export interface SelectedNode {
+  id: string;
+  name: string;
+  type: string;
+  server: string;
+  port: number;
+  uuid: string;
+  subId: string;
+}
+
 /** 分应用代理模式：all=全部走代理，allow=仅选中走代理，block=排除选中 */
 export interface AppScope {
   mode: string;         // all | allow | block
